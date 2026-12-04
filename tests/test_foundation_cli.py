@@ -150,3 +150,55 @@ def test_recreated_repository_cannot_inherit_registered_authorization(monkeypatc
     from foxforge.control_plane import ControlPlaneError
     with pytest.raises(ControlPlaneError, match="repository ID"):
         foundation_cli.client("owner/project", 17)
+
+
+def _plan_args(tmp_path):
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(PLAN), encoding="utf-8")
+    return ["tasks", "plan", "--project", "owner/project", "--issue", "47", "--plan-file", str(plan_file)]
+
+
+def test_optional_html_failure_warns_but_reaches_human_review(git_repo, tmp_path, monkeypatch, capsys):
+    from foxforge import review_artifacts
+    store, _ = setup_store(git_repo, tmp_path, monkeypatch)
+    monkeypatch.setenv("FOXFORGE_ALLOWED_GITHUB_USER_IDS", "5")
+    monkeypatch.setattr(foundation_cli, "ControlPlane", lambda: store)
+    monkeypatch.setattr(foundation_cli, "client", lambda *args: FakeAPI(issue()))
+    monkeypatch.setattr(review_artifacts, "render_html", lambda *a: (_ for _ in ()).throw(ValueError("token=abc12345678")))
+    args = _plan_args(tmp_path)
+    assert foundation_cli.main(args) == 0
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert result["warnings"] == [{"code": "html_render_failed", "artifact": "plan.html", "required": False}]
+    assert "WARNING" in captured.err and "html_render_failed" in captured.err and "abc12345678" not in captured.err + captured.out
+    task = store.task(result["task_id"])
+    artifact = Path(task["artifact_dir"])
+    assert task["state"] == "awaiting_human_review" and task["error_code"] is None
+    assert (artifact / "plan.json").is_file() and (artifact / "plan.md").is_file() and not (artifact / "plan.html").exists()
+    assert foundation_cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["duplicate"] is True
+
+
+def test_success_has_no_warning_field_or_stderr(git_repo, tmp_path, monkeypatch, capsys):
+    store, _ = setup_store(git_repo, tmp_path, monkeypatch)
+    monkeypatch.setenv("FOXFORGE_ALLOWED_GITHUB_USER_IDS", "5")
+    monkeypatch.setattr(foundation_cli, "ControlPlane", lambda: store)
+    monkeypatch.setattr(foundation_cli, "client", lambda *args: FakeAPI(issue()))
+    assert foundation_cli.main(_plan_args(tmp_path)) == 0
+    captured = capsys.readouterr()
+    assert "warnings" not in json.loads(captured.out) and captured.err == ""
+
+
+def test_required_artifact_failure_still_blocks_task(git_repo, tmp_path, monkeypatch, capsys):
+    from foxforge import review_artifacts
+    store, _ = setup_store(git_repo, tmp_path, monkeypatch)
+    monkeypatch.setenv("FOXFORGE_ALLOWED_GITHUB_USER_IDS", "5")
+    monkeypatch.setattr(foundation_cli, "ControlPlane", lambda: store)
+    monkeypatch.setattr(foundation_cli, "client", lambda *args: FakeAPI(issue()))
+    monkeypatch.setattr(review_artifacts, "atomic_json", lambda *a: (_ for _ in ()).throw(OSError("denied")))
+    args = _plan_args(tmp_path)
+    assert foundation_cli.main(args) == 1
+    with store.connect() as db:
+        row = db.execute("SELECT id,state,error_code FROM tasks").fetchone()
+    assert (row["state"], row["error_code"]) == ("blocked", "PLANNING_FAILED")
+    assert foundation_cli.main(args) == 1

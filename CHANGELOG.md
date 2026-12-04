@@ -4,6 +4,9 @@
 
 - Add a self-contained Fox Den Midnight (`DenKit v0.1`) HTML view for validated
   implementation plans while preserving the existing Markdown and JSON artifacts.
+  The view shows every subtask field, preserves multiline prose, and wraps long
+  content; `plan.html` is optional, written atomically, and a failure to produce it
+  is reported as a warning without blocking planning.
 - Centralize the ten semantic theme tokens and document their accessible,
   dependency-free use for future FoxForge surfaces.
 

@@ -141,10 +141,16 @@ def plan_task(args, store: ControlPlane) -> int:
             plan, telemetry = request_plan(requirement=issue.task_text, discovery_context=planner_context(discovery),
                                            store=store, task_id=task["id"])
         directory = store.artifacts(task["id"])
-        write_artifacts(directory, task, plan, discovery, telemetry)
+        warnings = write_artifacts(directory, task, plan, discovery, telemetry)
         task = store.update_task(task["id"], state="awaiting_human_review", activity="idle", plan=plan, artifact_dir=directory)
-        print(json.dumps({"task_id": task["id"], "state": task["state"], "artifact_dir": str(directory),
-                          "plan": str(directory / "plan.md")}, indent=2))
+        result = {"task_id": task["id"], "state": task["state"], "artifact_dir": str(directory),
+                  "plan": str(directory / "plan.md")}
+        if warnings:
+            result["warnings"] = [{"code": code, "artifact": "plan.html", "required": False} for code in warnings]
+            for code in warnings:
+                print(f"[foxforge] WARNING: optional presentation artifact plan.html was not generated ({code}); "
+                      "plan.json and plan.md are complete and the task is awaiting human review", file=sys.stderr)
+        print(json.dumps(result, indent=2))
         return 0
     except (OSError, GitError, ControlPlaneError, DiscoveryError, IssueError, PlanValidationError, PlanningProviderError, ValueError) as exc:
         code = exc.code.upper() if isinstance(exc, PlanningProviderError) else "PLANNING_FAILED"
