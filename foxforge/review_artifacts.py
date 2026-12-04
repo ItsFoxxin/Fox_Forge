@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import json
+import os
+import tempfile
 from html import escape
 from pathlib import Path
 
@@ -38,8 +39,13 @@ def _html(value) -> str:
     return escape(str(value), quote=True)
 
 
-def _items(values: list[str], empty: str = "None recorded.") -> str:
-    return "".join(f"<li>{_html(value)}</li>" for value in (values or [empty]))
+def _items(values: list[str], empty: str = "None recorded.", *, code: bool = False) -> str:
+    wrap = (lambda value: f"<code>{_html(value)}</code>") if code else _html
+    return "".join(f'<li class="prose">{wrap(value)}</li>' for value in (values or [empty]))
+
+
+def _field(heading: str, values: list[str], *, code: bool = False) -> str:
+    return f'<section class="task-field"><h4>{heading}</h4><ul>{_items(values, code=code)}</ul></section>'
 
 
 def render_html(task: dict, plan: dict, telemetry: dict) -> str:
@@ -50,11 +56,15 @@ def render_html(task: dict, plan: dict, telemetry: dict) -> str:
         subtasks.append(
             '<article class="task">'
             f"<h3>{_html(item['id'])}: {_html(item['title'])}</h3>"
-            f"<p>{_html(item['description'])}</p>"
+            f'<p class="prose">{_html(item["description"])}</p>'
             '<div class="task-meta">'
             f'<span class="chip">Capability: {_html(item["capability"])}</span>'
             f'<span class="chip">Dependencies: {_html(dependencies)}</span>'
-            "</div></article>"
+            "</div>"
+            + _field("Acceptance criteria", item["acceptance_criteria"])
+            + _field("Owned paths", item["owned_paths"], code=True)
+            + _field("Validation", item["validation"])
+            + "</article>"
         )
     route = telemetry.get("routed_via") or "not reported"
     model = telemetry.get("configured_model", "plan-file")
@@ -76,7 +86,7 @@ def render_html(task: dict, plan: dict, telemetry: dict) -> str:
       <div class="brand" aria-label="FoxForge">FoxForge · DenKit v0.1</div>
       <div>
         <h1>Implementation plan</h1>
-        <p class="lede">{_html(plan['summary'])}</p>
+        <p class="lede prose">{_html(plan['summary'])}</p>
       </div>
       <div class="status">Awaiting human review</div>
     </header>
@@ -106,9 +116,52 @@ def render_html(task: dict, plan: dict, telemetry: dict) -> str:
 """
 
 
-def write_artifacts(directory: Path, task: dict, plan: dict, discovery: dict, telemetry: dict) -> None:
+class PresentationArtifactError(Exception):
+    """Optional presentation artifact failed; ``code`` is a fixed, non-sensitive identifier."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def write_html_atomic(path: Path, task: dict, plan: dict, telemetry: dict) -> None:
+    """Render and atomically replace ``plan.html``; never leaves a partial final file."""
+    try:
+        document = render_html(task, plan, telemetry)
+        document.encode("utf-8")
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise PresentationArtifactError("html_render_failed") from None
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False,
+                                         prefix=".plan-html-", suffix=".tmp") as stream:
+            temporary = Path(stream.name)
+            stream.write(document)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+        temporary = None
+    except OSError:
+        raise PresentationArtifactError("html_write_failed") from None
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def write_artifacts(directory: Path, task: dict, plan: dict, discovery: dict, telemetry: dict) -> list[str]:
+    """Write required artifacts (failures propagate), then the optional HTML view.
+
+    Returns warning codes for optional presentation failures (empty on success).
+    """
     atomic_json(directory / "plan.json", plan)
     atomic_json(directory / "repository-discovery.json", discovery)
     atomic_json(directory / "model-telemetry.json", telemetry)
     (directory / "plan.md").write_text(render_markdown(task, plan, telemetry), encoding="utf-8")
-    (directory / "plan.html").write_text(render_html(task, plan, telemetry), encoding="utf-8")
+    try:
+        write_html_atomic(directory / "plan.html", task, plan, telemetry)
+    except PresentationArtifactError as exc:
+        return [exc.code]
+    return []

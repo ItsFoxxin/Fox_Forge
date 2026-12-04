@@ -27,6 +27,8 @@ def css() -> str:
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }}
 * {{ box-sizing: border-box; }}
+h1, h2, h3, h4, p, li, dd, dt, code, .chip, .brand, .status {{ overflow-wrap: anywhere; min-width: 0; }}
+.prose {{ white-space: pre-wrap; }}
 html {{ background: var(--den-midnight); color: var(--den-cream); }}
 body {{
   margin: 0;
@@ -43,7 +45,7 @@ body {{
 }}
 .skip-link:focus {{ top: 1rem; outline: .2rem solid var(--den-cream); outline-offset: .15rem; }}
 .masthead {{
-  display: grid; gap: 1rem; padding: clamp(1.35rem, 4vw, 2.5rem);
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; padding: clamp(1.35rem, 4vw, 2.5rem);
   border: 1px solid var(--den-border); border-radius: .9rem;
   background: var(--den-raised);
 }}
@@ -52,6 +54,9 @@ h1, h2, h3 {{ margin: 0; line-height: 1.2; letter-spacing: -.015em; }}
 h1 {{ font-size: clamp(2rem, 6vw, 3.75rem); }}
 h2 {{ margin-bottom: 1rem; font-size: 1.35rem; }}
 h3 {{ font-size: 1.05rem; }}
+h4 {{ margin: 0 0 .35rem; color: var(--den-muted); font-size: .8rem; font-weight: 750; letter-spacing: .06em; text-transform: uppercase; }}
+.task-field {{ margin-top: .85rem; min-width: 0; }}
+.task-field ul {{ margin: 0; }}
 p {{ margin: .65rem 0 0; }}
 .lede {{ max-width: 68ch; color: var(--den-muted); font-size: 1.05rem; }}
 .status {{
@@ -60,21 +65,21 @@ p {{ margin: .65rem 0 0; }}
   background: var(--den-amber); color: var(--den-midnight); font-weight: 800;
 }}
 .status::before {{ content: "◆"; font-size: .7rem; }}
-.meta {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .75rem; margin: 1rem 0 0; }}
+.meta {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); gap: .75rem; margin: 1rem 0 0; }}
 .meta div, .card {{
   border: 1px solid var(--den-border); border-radius: .75rem;
   background: var(--den-raised);
 }}
-.meta div {{ padding: .85rem 1rem; }}
+.meta div {{ padding: .85rem 1rem; min-width: 0; }}
 .meta dt {{ color: var(--den-muted); font-size: .78rem; font-weight: 750; letter-spacing: .06em; text-transform: uppercase; }}
 .meta dd {{ margin: .2rem 0 0; overflow-wrap: anywhere; }}
-main {{ display: grid; gap: 1rem; margin-top: 1rem; }}
+main {{ display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; margin-top: 1rem; }}
 .card {{ padding: clamp(1rem, 3vw, 1.5rem); }}
-.task-grid {{ display: grid; gap: .75rem; }}
-.task {{ padding: 1rem; border-left: .25rem solid var(--den-coral); border-radius: .45rem; background: var(--den-slate); }}
+.task-grid {{ display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; }}
+.task {{ min-width: 0; padding: 1rem; border-left: .25rem solid var(--den-coral); border-radius: .45rem; background: var(--den-slate); }}
 .task-meta {{ display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }}
 .chip {{
-  display: inline-flex; padding: .25rem .55rem; border: 1px solid var(--den-border);
+  display: inline-flex; max-width: 100%; white-space: normal; padding: .25rem .55rem; border: 1px solid var(--den-border);
   border-radius: 999px; background: var(--den-midnight); color: var(--den-mint);
   font: 700 .78rem ui-monospace, SFMono-Regular, Consolas, monospace;
 }}
