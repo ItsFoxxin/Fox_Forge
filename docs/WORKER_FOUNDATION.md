@@ -116,13 +116,69 @@ before dispatch; unknown/interrupted allocations are not reused by a retry.
 Mock `tokens=200` is a deterministic synthetic budget charge, not measured provider
 usage. Real inference and provider accounting remain deferred.
 
-The controller validates artifact names, sizes and hashes, writes bounded artifacts
-under `artifacts/<fixture-task>/<attempt>/` before committing success, and refuses
-symlinks/overwrites. Failed transactions can leave inspectable orphan artifacts;
-they never authorize another run. Backup verification now includes worker table
-counts and worker artifact presence. Use the existing quiesced SQLite/artifact
-backup procedure. The separate worker inbox also needs archival preservation if
-a real worker is later provisioned; do not erase receipts to retry uncertain work.
+The controller validates artifact names, sizes and hashes before it accepts any
+terminal result, then persists them in three steps. SQLite and the filesystem are
+**not** one atomic transaction; the design keeps every intermediate state
+identifiable instead.
+
+1. **Stage.** Files are written (`O_EXCL`, fsync) to the attempt-specific
+   `artifacts/.staging/<attempt>/`, manifest first (`.manifest.json`, a reserved name
+   that is never a valid artifact path). Nothing staged is committed evidence.
+2. **Commit.** The attempt/event/audit rows commit in SQLite.
+3. **Promote.** Only after the commit, the verified staged directory is renamed to
+   `artifacts/<fixture-task>/<attempt>/`. That location therefore only holds artifacts
+   of committed results. A crash or error between 2 and 3 leaves a committed result
+   with staged files; it is audited as `artifact_promotion_pending`.
+
+Symlinks, overwrites and nested names are still refused. An existing staged or
+committed location with any content (even identical) rejects the event and is
+preserved: uncertain files are never deleted, overwritten or silently adopted.
+
+`WorkerController.reconcile_artifacts()` is a repeatable, read-only comparison of the
+tree against committed attempts. It reports `committed`, `pending_promotion`,
+`missing`, `mismatched`, `orphaned_staging` (partial persistence, or files whose
+SQLite commit rolled back), `orphaned_committed` and `inconsistent` (symlinks,
+duplicates, unreferenced files, corrupt manifests), plus per-attempt `details`.
+`reconcile_artifacts(promote=True)` is an explicit operator action that only
+performs the missing rename for staged files that exactly match a committed result.
+Orphans and inconsistencies need operator inspection; they never authorize another
+run, restart an uncertain attempt or refund its inference reservation. Pre-0.4.0
+planning artifacts under the same root are ignored.
+
+Backup verification includes worker table counts, requires every committed worker
+artifact to exist at the committed location with the recorded digest (staged-only or
+corrupted evidence fails verification), and copies orphaned/staged files unchanged.
+Use the existing quiesced SQLite/artifact backup procedure. The separate worker inbox
+also needs archival preservation if a real worker is later provisioned; do not erase
+receipts to retry uncertain work.
+
+### Container termination and recovery guarantees
+
+- `DockerSandbox.remove(name)` accepts only a supervisor-generated
+  `foxforge-fixture-<32 hex>` name. It returns `"removed"` only when `docker rm -f`
+  succeeds, or `"absent"` only when that fails and an independent
+  `docker ps -a --filter name=^/<name>$` succeeds and lists nothing. A nonzero result,
+  timeout, unreachable daemon, failed or unparseable listing, or a still-present
+  container raises `ContainerCleanupError`; the exact container name and a bounded
+  reason are retained (`DockerSandbox.unresolved`). Every Docker call is bounded (15 s)
+  and repeating cleanup is safe.
+- Killing the Docker CLI process is never evidence that the container stopped.
+- If cleanup stays unresolved, the sandbox returns `interrupted`/`cleanup_unresolved`
+  (never `succeeded`, even when the fixture passed), keeping the execution evidence,
+  artifacts and the original status/reason. The runtime records the container in the
+  worker-local inbox (`cleanup_unresolved` table, `WorkerRuntime.unresolved_cleanups()`)
+  before sending the terminal event; the demo prints it. The controller sees only the
+  `cleanup_unresolved` reason; the container name stays on the worker host, where the
+  container also carries its `foxforge.prototype` and expiry labels.
+- The controller's `cancelled` state is a **logical** decision that rejects later results.
+  It is not an acknowledgment that a container stopped. Worker revocation is likewise
+  not remote termination: a revoked identity cannot submit new events, but the lease and
+  any running container stay uncertain until expiry recovery and explicit cleanup.
+- Recovery after a container survives its supervisor remains explicit:
+  `python -m foxforge.worker_demo --cleanup-expired` verifies each owned, expired,
+  labelled container individually (it exits nonzero and lists unresolved containers).
+  Unrelated and unexpired containers are never touched, and an uncertain attempt is
+  never restarted. There is no remote cancellation transport in this prototype.
 
 ## Run the disposable prototype
 

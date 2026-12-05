@@ -16,6 +16,12 @@
 - Include worker tables/artifacts in existing backup verification. No core task
   records, legacy histories or production installations are rewritten.
 
+- Security corrections: verify Docker container removal (or independently proven
+  absence) and report unresolved cleanup as an uncertain `interrupted` attempt with
+  the container identity preserved; stage artifacts per attempt, promote them only
+  after the SQLite commit, and add repeatable artifact reconciliation. Backup
+  verification now requires committed worker artifacts to match their results.
+
 Deployment impact: worker execution is synthetic-only and optional. No worker is
 added to production Compose. Deploy no prototype on the existing control-plane VM;
 use a separate disposable Docker host/CI runner. See docs/WORKER_FOUNDATION.md.

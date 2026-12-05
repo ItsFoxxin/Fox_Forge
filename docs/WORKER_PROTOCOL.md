@@ -93,7 +93,7 @@ increasing integer 1–64, beginning with `accepted`. `usage` has exactly cumula
 | `checkpoint` | `{checkpoint:"sandbox_starting"}` or `{checkpoint:"sandbox_finished"}` |
 | `tool` | `{operation,target,parameters_digest,outcome}`; operation is registered, target is scoped, digest binds parameters; outcome `allowed`, `denied`, `succeeded` or `failed` |
 | `result` | `{status:"succeeded",reason,artifacts}`; requires prior broker validation-success evidence |
-| `failure` | `{status:"failed" or "interrupted",reason,artifacts}` |
+| `failure` | `{status:"failed" or "interrupted",reason,artifacts}`; `interrupted`/`cleanup_unresolved` means container removal could not be verified |
 | `cancelled` | `{status:"cancelled",reason,artifacts}` |
 
 `reason` is a bounded identifier/code, never raw exceptions, provider bodies,
@@ -104,7 +104,10 @@ Artifact references are unique `{path,sha256,size}` objects, at most four and at
 most the task's aggregate byte limit. Content travels separately; this prototype
 uses bounded base64 in the sandbox response and byte buffers at controller ingest.
 The controller verifies exact names, sizes and hashes before persisting flat
-artifacts and terminal state. Unreferenced files and symlinks are refused. A signed
+artifacts and terminal state. Artifacts are staged per attempt, promoted to the committed
+location only after the SQLite commit, and reconciled afterwards (see
+`docs/WORKER_FOUNDATION.md`). Unreferenced files and symlinks are refused; the reserved
+`.manifest.json` record is the only non-artifact file. A signed
 result with forged content, wrong assignment/attempt, unapproved tool success,
 expired lease or duplicate sequence cannot advance state.
 
@@ -115,6 +118,8 @@ Cancellation is a controller-signed payload with exactly `kind:"cancel"`,
 Every field must match the live assignment. An unauthorized or stale cancellation
 does not control a worker. The controller marks cancellation immediately and
 rejects later results; it does not depend on a late worker result to revoke authority.
+This logical state is not proof that the container stopped; verified removal is a
+separate supervisor-side guarantee.
 The transport must deliver cancellation to the supervisor, which removes the
 container, not merely its attached Docker client. CI exercises local delivery;
 network delivery/acknowledgment is deferred.
