@@ -17,6 +17,15 @@ from .capabilities import get_capability
 from .worker_fixture import PROFILE_DIGEST, repository
 
 
+class ArtifactPersistenceError(p.ProtocolError):
+    """Artifact staging/promotion failed; any partial files are preserved, never deleted."""
+    code = "artifact_persistence_failed"
+
+
+STAGING = ".staging"      # attempt-specific, uncommitted evidence: artifacts/.staging/<attempt>/
+MANIFEST = ".manifest.json"  # reserved record in each attempt directory (leading dots are never valid artifact names)
+
+
 class WorkerController:
     def __init__(self, store: ControlPlane, signing_key, *, trusted_actor_ids: set[int], clock=time.time, concurrency=1):
         if not trusted_actor_ids or any(type(x) is not int or x <= 0 for x in trusted_actor_ids):
@@ -106,9 +115,9 @@ class WorkerController:
     def ingest(self, raw: bytes, *, artifacts: dict[str, bytes] | None = None):
         try:
             return self._ingest(raw, artifacts=artifacts)
-        except p.ProtocolError:
+        except p.ProtocolError as problem:
             with self.store.transaction() as db:
-                self._audit(db, "message_rejected", "denied", code="protocol_rejected",
+                self._audit(db, "message_rejected", "denied", code=getattr(problem, "code", "protocol_rejected"),
                             message_digest=hashlib.sha256(raw[:p.MAX_MESSAGE] if isinstance(raw, bytes) else b"").hexdigest())
             raise
 
@@ -116,6 +125,7 @@ class WorkerController:
         outer = p.decode(raw)
         if not isinstance(outer, dict) or not isinstance(outer.get("key_id"), str):
             raise p.ProtocolError("Missing worker identity")
+        staged = False
         with self.store.transaction() as db:
             worker = db.execute("SELECT * FROM workers_v1 WHERE id=? AND active=1", (outer["key_id"],)).fetchone()
             if not worker:
@@ -149,7 +159,9 @@ class WorkerController:
                     evidence = [json.loads(r[0])["data"] for r in db.execute("SELECT event_json FROM worker_events_v1 WHERE attempt_id=?", (row["id"],)) if json.loads(r[0])["kind"] == "tool"]
                     if not any(e["operation"] == "validation.execute" and e["outcome"] == "succeeded" for e in evidence):
                         raise p.ProtocolError("Success requires actual validation evidence")
-                self._store_artifacts(assignment, artifacts or {})
+                # Files go to attempt-specific staging only. They are promoted to the committed
+                # location after the SQLite commit below; the two are NOT one atomic transaction.
+                staged = self._stage_artifacts(assignment, event, artifacts or {})
             elif artifacts:
                 raise p.ProtocolError("Artifacts only accompany final results")
             state = event["data"]["status"] if terminal else "accepted"
@@ -159,39 +171,223 @@ class WorkerController:
                 (state, event["sequence"], event["usage"]["requests"], event["usage"]["tokens"], safe if terminal else None, row["id"]))
             self._audit(db, event["kind"], state, attempt_id=row["id"], sequence=event["sequence"],
                         event_digest=p.digest(event), data=event["data"])
+        if staged:
+            self._complete_promotion(assignment)
         return state
 
-    def _store_artifacts(self, assignment, contents):
-        if not contents:
-            return
-        # IDs and bytes have already passed the strict contract/integrity checks.
-        root = self.store.path.parent / "artifacts"
-        directory = root / assignment["task_id"] / assignment["attempt_id"]
-        for ancestor in (root, directory.parent, directory):
-            if ancestor.is_symlink():
-                raise p.ProtocolError("Artifact directories cannot be symlinks")
-            ancestor.mkdir(mode=0o700, exist_ok=True)
-        for name, body in contents.items():
-            if "/" in name:  # prototype exports flat, bounded artifacts only
-                raise p.ProtocolError("Nested artifacts are not supported by the prototype")
-            target = directory / name
-            if target.is_symlink():
-                raise p.ProtocolError("Artifact symlinks are forbidden")
-            if target.exists():
-                if target.read_bytes() != body:
-                    raise p.ProtocolError("Refusing to overwrite an existing artifact")
-            else:
-                with target.open("xb") as stream:
-                    stream.write(body)
-                    stream.flush()
-                    os.fsync(stream.fileno())
+    def _root(self):
+        return self.store.path.parent / "artifacts"
+
+    @staticmethod
+    def _make_directories(*directories):
+        for directory in directories:
+            if directory.is_symlink():
+                raise ArtifactPersistenceError("Artifact directories cannot be symlinks")
+            directory.mkdir(mode=0o700, exist_ok=True)
+
+    @staticmethod
+    def _sync_directories(*directories):
         if hasattr(os, "O_DIRECTORY"):
-            for ancestor in (directory, directory.parent, root):
-                fd = os.open(ancestor, os.O_RDONLY | os.O_DIRECTORY)
+            for directory in directories:
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
                 try:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
+
+    @staticmethod
+    def _write_new(target, body):
+        if target.is_symlink():
+            raise ArtifactPersistenceError("Artifact symlinks are forbidden")
+        with target.open("xb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    def _stage_artifacts(self, assignment, event, contents):
+        """Write one terminal event's artifacts to attempt-specific staging. Returns True if staged.
+
+        Runs after every contract/integrity check and before the SQLite commit. Nothing here
+        is committed evidence. Existing staged or committed files are never overwritten,
+        deleted or adopted; a conflict rejects the event and preserves what was found.
+        """
+        if not contents:
+            return False
+        if any("/" in name for name in contents):  # prototype exports flat, bounded artifacts only
+            raise ArtifactPersistenceError("Nested artifacts are not supported by the prototype")
+        root = self._root()
+        committed = root / assignment["task_id"] / assignment["attempt_id"]
+        staging = root / STAGING / assignment["attempt_id"]
+        try:
+            for ancestor in (root, root / assignment["task_id"], committed):
+                if ancestor.is_symlink():
+                    raise ArtifactPersistenceError("Artifact directories cannot be symlinks")
+            if committed.exists():
+                raise ArtifactPersistenceError("Committed artifact location already holds unrelated evidence; preserved for inspection")
+            self._make_directories(root, root / STAGING, staging)
+            manifest = p.canonical({"version": 1, "task_id": assignment["task_id"], "attempt_id": assignment["attempt_id"],
+                                    "event_digest": p.digest(event), "artifacts": event["data"]["artifacts"]})
+            existing = {entry.name for entry in staging.iterdir()}
+            # Manifest first, so interrupted persistence is identifiable as incomplete.
+            for name, body in [(MANIFEST, manifest), *sorted(contents.items())]:
+                target = staging / name
+                if name in existing or target.exists() or target.is_symlink():
+                    if target.is_symlink() or target.read_bytes() != body:
+                        raise ArtifactPersistenceError("Refusing to overwrite staged artifact evidence")
+                else:
+                    self._write_new(target, body)
+            self._sync_directories(staging, staging.parent, root)
+        except OSError:
+            raise ArtifactPersistenceError("Artifact staging failed; partial staged evidence is preserved") from None
+        return True
+
+    def _complete_promotion(self, assignment):
+        """After the SQLite commit, atomically move verified staged files to the committed location.
+
+        A failure leaves the committed record and the staged files in place; the pending
+        promotion is audited and found by `reconcile_artifacts`. It is never retried silently.
+        """
+        try:
+            self._promote(assignment["task_id"], assignment["attempt_id"])
+        except (OSError, p.ProtocolError):
+            with self.store.transaction() as db:
+                self._audit(db, "artifact_promotion_pending", "pending", attempt_id=assignment["attempt_id"])
+
+    def _promote(self, task_id, attempt_id):
+        root = self._root()
+        staging, committed = root / STAGING / attempt_id, root / task_id / attempt_id
+        row = self.attempt(attempt_id)
+        refs = json.loads(row["result_json"])["data"]["artifacts"] if row["result_json"] else []
+        if row["task_id"] != task_id or not refs:
+            raise ArtifactPersistenceError("No committed artifact references for this attempt")
+        for ancestor in (root, root / STAGING, staging, root / task_id, committed):
+            if ancestor.is_symlink():
+                raise ArtifactPersistenceError("Artifact directories cannot be symlinks")
+        if committed.exists():
+            raise ArtifactPersistenceError("Committed artifact location already exists; refusing to overwrite")
+        if self._inspect_directory(staging, refs, task_id, attempt_id):
+            raise ArtifactPersistenceError("Staged artifacts do not match the committed result")
+        self._make_directories(root / task_id)
+        os.rename(staging, committed)  # atomic within one filesystem; never replaces existing evidence
+        self._sync_directories(committed.parent, staging.parent, root)
+
+    @staticmethod
+    def _inspect_directory(directory, refs, task_id, attempt_id):
+        """Return sorted problem codes for one attempt directory against the committed references."""
+        problems = set()
+        expected = {ref["path"]: ref for ref in refs}
+        entries = {}
+        for entry in directory.iterdir():
+            if entry.is_symlink():
+                problems.add("symlink")
+            elif entry.is_file():
+                entries[entry.name] = entry
+            else:
+                problems.add("unexpected_entry")
+        for name, ref in expected.items():
+            entry = entries.get(name)
+            if entry is None:
+                problems.add("missing")
+                continue
+            body = entry.read_bytes()
+            if len(body) != ref["size"] or hashlib.sha256(body).hexdigest() != ref["sha256"]:
+                problems.add("mismatched")
+        if set(entries) - set(expected) - {MANIFEST}:
+            problems.add("unreferenced")
+        record = entries.get(MANIFEST)
+        if record is None:
+            problems.add("manifest_missing")
+        else:
+            try:
+                value = json.loads(record.read_bytes())
+                if value.get("task_id") != task_id or value.get("attempt_id") != attempt_id or value.get("artifacts") != refs:
+                    problems.add("manifest_mismatch")
+            except (ValueError, AttributeError):
+                problems.add("manifest_mismatch")
+        return sorted(problems)
+
+    def reconcile_artifacts(self, *, promote=False):
+        """Compare the artifact tree with committed attempt records. Read-only unless promote=True.
+
+        Reports (sorted, repeatable, never deleting, overwriting or adopting anything):
+        `committed` attempts whose files match their signed result; `pending_promotion`
+        (committed result, verified staged files not yet moved); `missing`/`mismatched` committed
+        evidence; `orphaned_staging` (staged, no committed result: incomplete or uncommitted);
+        `orphaned_committed` (files at a committed location with no matching committed
+        result); and `inconsistent` (symlinks, duplicate copies, unreferenced or
+        corrupted files). `promote=True` is an explicit operator action that only
+        performs the missing rename for staged sets that exactly match a committed result.
+        """
+        root = self._root()
+        with self.store.connect() as db:
+            rows = db.execute("SELECT id,task_id,state,result_json FROM worker_attempts_v1").fetchall()
+        report = {name: [] for name in ("committed", "pending_promotion", "promoted", "missing", "mismatched",
+                                        "orphaned_staging", "orphaned_committed", "inconsistent")}
+        expected, details = {}, {}
+        for row in rows:
+            if row["result_json"]:
+                refs = json.loads(row["result_json"])["data"]["artifacts"]
+                if refs:
+                    expected[row["id"]] = (row["task_id"], refs)
+        if root.is_symlink():
+            report["inconsistent"].append("artifacts")
+            return {**report, "consistent": False, "details": {}}
+        staging_root = root / STAGING
+        for attempt_id, (task_id, refs) in sorted(expected.items()):
+            committed, staged = root / task_id / attempt_id, staging_root / attempt_id
+            if committed.is_symlink() or staged.is_symlink() or (task_id and (root / task_id).is_symlink()):
+                report["inconsistent"].append(attempt_id)
+            elif committed.is_dir():
+                problems = self._inspect_directory(committed, refs, task_id, attempt_id)
+                if staged.exists():
+                    report["inconsistent"].append(attempt_id)  # duplicate copy preserved, not chosen between
+                elif not problems:
+                    report["committed"].append(attempt_id)
+                else:
+                    details[attempt_id] = problems
+                    if set(problems) - {"missing", "mismatched"}:
+                        report["inconsistent"].append(attempt_id)
+                    else:
+                        report["mismatched" if "mismatched" in problems else "missing"].append(attempt_id)
+            elif staged.is_dir():
+                problems = self._inspect_directory(staged, refs, task_id, attempt_id)
+                if problems:
+                    details[attempt_id] = problems
+                    report["inconsistent"].append(attempt_id)
+                elif promote:
+                    try:
+                        self._promote(task_id, attempt_id)
+                    except (OSError, p.ProtocolError):
+                        report["pending_promotion"].append(attempt_id)
+                    else:
+                        with self.store.transaction() as db:
+                            self._audit(db, "artifact_promoted", "reconciled", attempt_id=attempt_id)
+                        report["promoted"].append(attempt_id)
+                else:
+                    report["pending_promotion"].append(attempt_id)
+            else:
+                report["missing"].append(attempt_id)
+        if staging_root.is_symlink():
+            report["inconsistent"].append(STAGING)
+        elif staging_root.is_dir():
+            for entry in sorted(staging_root.iterdir()):
+                if entry.name not in expected:
+                    report["orphaned_staging"].append(entry.name)
+        if root.is_dir():
+            for task_dir in sorted(root.iterdir()):
+                if task_dir.name == STAGING or not (task_dir.name.startswith("fixture_") or task_dir.name in {row["task_id"] for row in rows}):
+                    continue  # core planning artifacts share this root and are not worker evidence
+                if task_dir.is_symlink() or not task_dir.is_dir():
+                    report["inconsistent"].append(task_dir.name)
+                    continue
+                for attempt_dir in sorted(task_dir.iterdir()):
+                    if expected.get(attempt_dir.name, (None,))[0] != task_dir.name:
+                        report["orphaned_committed"].append(f"{task_dir.name}/{attempt_dir.name}")
+        for name in report:
+            report[name] = sorted(set(report[name]))
+        report["consistent"] = not any(report[name] for name in report if name not in {"committed", "promoted"})
+        report["details"] = {key: details[key] for key in sorted(details)}
+        return report
 
     @staticmethod
     def _verify_artifacts(refs, contents, maximum):
