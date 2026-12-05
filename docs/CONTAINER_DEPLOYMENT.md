@@ -277,6 +277,35 @@ Compose checkout from the application UID. No timer invokes inference.
 
 ## Upgrades, backups and rollback
 
+### Upgrading an existing 0.3.1 container deployment to 0.4.0
+
+This is an operator-run checklist, not an automatic migration, and it was not
+exercised against any live deployment by the release process.
+
+1. Stop every writer (discovery timer, service and manual planning commands), then
+   take a new backup with `storage backup --writers-stopped` and confirm it with
+   `storage verify --directory`. Restore into a new directory to check task history.
+2. Keep the 0.3.1 image (by digest or saved archive) and the verified backup.
+3. Build `foxforge:0.4.0`, review `docker compose --profile cli config --quiet`,
+   then run `storage verify`, `projects list` and a known `tasks show` against a
+   copy before switching `compose.yaml` to the new image.
+4. Compatibility: the control plane remains planning-only and schema version 1.
+   Existing task histories, authorizations and artifacts are not rewritten. The
+   0.4.0 worker tables (`workers_v1`, `worker_attempts_v1`, `worker_events_v1`) are
+   additive and appear only if a worker controller is used against that database;
+   the production Compose stack runs no worker and mounts no Docker socket.
+5. Worker receipts and committed worker artifacts are included in backup
+   verification; staged-only or mismatched worker artifacts fail verification.
+6. Rollback: stop writers, archive and verify the current state **with 0.4.0**
+   (older readers ignore worker tables but cannot validate worker histories or
+   artifacts), then restart the retained 0.3.1 image against a verified copy. Tasks
+   created after the upgrade stay in the archive and are not silently merged.
+7. The experimental synthetic worker runs only on a separate disposable host; see
+   [WORKER_FOUNDATION.md](WORKER_FOUNDATION.md). Do not move it onto this VM.
+
+New plans also write an optional `plan.html`; see [DENKIT.md](DENKIT.md) for its
+limitations.
+
 Before an upgrade, stop both generations of writers and archive each control
 plane separately with `storage backup --writers-stopped`. Stop the gateway before
 backing up `/var/lib/freellmapi` plus its protected encryption-key configuration;
