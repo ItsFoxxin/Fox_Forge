@@ -14,7 +14,7 @@ from . import worker_protocol as p
 from .control_plane import ControlPlane
 from .security import require_execution_worker
 from .worker_controller import WorkerController
-from .worker_docker import DockerSandbox, cleanup_expired
+from .worker_docker import ContainerCleanupError, DockerSandbox, cleanup_expired
 from .worker_runtime import WorkerRuntime
 
 
@@ -38,8 +38,12 @@ def exercise(directory: Path, sandbox, *, scenario="success", duration=60, cance
         if not controller.recover_expired():
             raise
     result = controller.attempt(payload["attempt_id"])
-    return {"attempt_id": result["id"], "state": result["state"], "requests": result["requests"],
-            "tokens": result["tokens"], "result": json.loads(result["result_json"]) if result["result_json"] else None}
+    summary = {"attempt_id": result["id"], "state": result["state"], "requests": result["requests"],
+               "tokens": result["tokens"], "result": json.loads(result["result_json"]) if result["result_json"] else None}
+    unresolved = worker.unresolved_cleanups()
+    if unresolved:  # containers that may still run; recover explicitly with --cleanup-expired
+        summary["cleanup_unresolved"] = unresolved
+    return summary
 
 
 def main(argv=None):
@@ -53,7 +57,11 @@ def main(argv=None):
     try:
         require_execution_worker()
         if args.cleanup_expired:
-            print(json.dumps({"removed": cleanup_expired()}))
+            try:
+                print(json.dumps({"removed": cleanup_expired()}))
+            except ContainerCleanupError as problem:
+                print(json.dumps({"removed": problem.removed, "unresolved": [{"container": c, "detail": d} for c, d in problem.unresolved]}))
+                return 1
             return 0
         if args.state_dir is None:
             parser.error("--state-dir is required and must be new")

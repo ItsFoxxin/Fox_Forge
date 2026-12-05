@@ -6,6 +6,7 @@ independent worker inbox only prevents replay; it cannot authorize any new work.
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -26,7 +27,30 @@ class WorkerRuntime:
         self.worker_id, self.key, self.controller, self.inbox, self.clock = worker_id, signing_key, controller_public_key, inbox, clock
         with closing(sqlite3.connect(inbox)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS receipts(assignment_id TEXT PRIMARY KEY, attempt_id TEXT UNIQUE, digest TEXT NOT NULL, state TEXT NOT NULL)")
+            # Additive operator record of containers whose removal could not be verified.
+            # Rows are evidence for investigation; nothing here deletes or retries them.
+            db.execute("CREATE TABLE IF NOT EXISTS cleanup_unresolved(attempt_id TEXT PRIMARY KEY, container TEXT NOT NULL, "
+                       "detail TEXT NOT NULL, original_status TEXT NOT NULL, original_reason TEXT NOT NULL)")
             db.commit()
+
+    def unresolved_cleanups(self):
+        """Containers that may still be running after an attempt; for explicit operator recovery."""
+        with closing(sqlite3.connect(self.inbox)) as db:
+            rows = db.execute("SELECT attempt_id,container,detail,original_status,original_reason FROM cleanup_unresolved ORDER BY attempt_id").fetchall()
+        return [dict(zip(("attempt_id", "container", "detail", "original_status", "original_reason"), row)) for row in rows]
+
+    def _record_cleanup(self, attempt_id, value):
+        p.fields(value, "state container detail original_status original_reason")
+        if (value["state"] != "unresolved" or not isinstance(value["container"], str)
+                or not re.fullmatch(r"foxforge-fixture-[0-9a-f]{32}", value["container"])
+                or value["original_status"] not in {"succeeded", "failed", "cancelled", "interrupted"}):
+            raise p.ProtocolError("Malformed cleanup record")
+        p.identifier(value["detail"])
+        p.identifier(value["original_reason"])
+        with closing(sqlite3.connect(self.inbox)) as db:
+            db.execute("INSERT OR IGNORE INTO cleanup_unresolved VALUES (?,?,?,?,?)",
+                       (attempt_id, value["container"], value["detail"], value["original_status"], value["original_reason"]))
+            db.commit()  # durable before any terminal event can be rejected or lost
 
     def run(self, signed_assignment: bytes, sandbox, emit, *, cancelled=lambda: False):
         require_execution_worker()
@@ -67,7 +91,13 @@ class WorkerRuntime:
                 usage.update(requests=1, tokens=200)
                 event("checkpoint", {"checkpoint": "sandbox_starting"})
                 result = sandbox.run(assignment, cancelled=cancelled)
-                p.fields(result, "status reason evidence artifacts")
+                if not isinstance(result, dict) or not {"status", "reason", "evidence", "artifacts"} <= set(result) <= {"status", "reason", "evidence", "artifacts", "cleanup"}:
+                    raise p.ProtocolError("Unexpected or missing protocol fields")
+                if "cleanup" in result:
+                    # Unverified container removal: the attempt is uncertain, never successful or merely cancelled.
+                    self._record_cleanup(assignment["attempt_id"], result["cleanup"])
+                    if result["status"] != "interrupted" or result["reason"] != "cleanup_unresolved":
+                        raise p.ProtocolError("Unresolved cleanup must be reported as an interrupted attempt")
                 reply_status, reason, evidence, artifacts = (result[name] for name in ("status", "reason", "evidence", "artifacts"))
                 if not isinstance(reply_status, str) or reply_status not in {"succeeded", "failed", "cancelled", "interrupted"} or not isinstance(evidence, list) or len(evidence) > 12:
                     raise p.ProtocolError("Malformed sandbox result")
@@ -77,7 +107,9 @@ class WorkerRuntime:
                     event("tool", item)
                 event("checkpoint", {"checkpoint": "sandbox_finished"})
             if self.clock() >= assignment["expires_at"]:
-                state, reason = "interrupted", "lease_expired"
+                state = "interrupted"
+                if reason != "cleanup_unresolved":
+                    reason = "lease_expired"
             refs = []
             if not isinstance(artifacts, dict) or len(artifacts) > 4 or any(not isinstance(x, bytes) for x in artifacts.values()) or sum(len(x) for x in artifacts.values()) > assignment["budgets"]["artifact_bytes"]:
                 raise p.ProtocolError("Sandbox artifacts exceed policy")

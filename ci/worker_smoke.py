@@ -45,6 +45,7 @@ def main():
         finally:
             os.environ.pop("FOXFORGE_TEST_SECRET", None)
             sandbox.remove(name)
+        assert sandbox.remove(name) == "absent" and sandbox.remove(name) == "absent"  # verified, repeatable absence
         remaining = subprocess.run([sandbox.exe, "ps", "-aq", "--filter=label=foxforge.prototype=true"], capture_output=True, text=True, check=True, timeout=15)
         assert not remaining.stdout.strip(), "Prototype containers were not cleaned up"
     print("Worker boundaries, mock planning, real tests, scope denial, resource limits, cancellation and cleanup verified")
