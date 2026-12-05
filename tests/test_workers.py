@@ -839,3 +839,27 @@ def test_uncertain_attempts_are_not_restarted_or_refunded(context):
     assert c.recover_expired() == []
     with c.store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM worker_attempts_v1").fetchone()[0] == 1   # no automatic replacement attempt
+
+
+def test_planning_artifacts_including_plan_html_share_the_root_without_misclassification(context, tmp_path):
+    from foxforge.review_artifacts import write_artifacts
+    from tests.test_review_artifacts import PLAN, TASK, TELEMETRY
+    c, ck, wk, clock, a, raw = context
+    c.ingest(event(context))
+    message, files = terminal(context, ("validation.txt", BODY))
+    c.ingest(message, artifacts=files)
+    # Planning task directories live beside worker evidence under the same artifacts root.
+    full = tmp_path / "artifacts" / "task_planfull"
+    partial = tmp_path / "artifacts" / "task_planpartial"
+    full.mkdir(parents=True), partial.mkdir(parents=True)
+    assert write_artifacts(full, TASK, PLAN, {"commit": "a" * 40}, TELEMETRY) == []
+    write_artifacts(partial, TASK, PLAN, {"commit": "a" * 40}, TELEMETRY)
+    (partial / "plan.html").unlink()  # optional HTML absent
+    report = c.reconcile_artifacts()
+    assert report["consistent"] and report["committed"] == [a["attempt_id"]]
+    assert not report["orphaned_committed"] and not report["inconsistent"] and not report["orphaned_staging"]
+    assert (full / "plan.html").is_file()
+    copy_dir = tmp_path.parent / (tmp_path.name + "-plan-backup")
+    backup(tmp_path, copy_dir)
+    assert (copy_dir / "artifacts" / "task_planfull" / "plan.html").read_bytes() == (full / "plan.html").read_bytes()
+    assert verify_directory(copy_dir)["counts"]["worker_attempts_v1"] == 1
