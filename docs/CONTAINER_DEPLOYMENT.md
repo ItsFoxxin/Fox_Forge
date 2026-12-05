@@ -1,4 +1,9 @@
-# FoxForge 0.3.1 on Debian 13
+# FoxForge 0.4.0 on Debian 13
+
+This guide deploys the **planning-only control plane**. The optional 0.4.0
+[fixture worker prototype](WORKER_FOUNDATION.md) runs only on a separate disposable
+Linux Docker host/CI runner. Do not run it on the production control-plane VM or
+mount a Docker socket into this stack. No live worker migration is included.
 
 This is an operator-run deployment guide, not an automatic migration. The existing
 0.3.0 venv, `/etc/foxforge`, clones and authoritative database remain intact.
@@ -39,8 +44,8 @@ sudo git -C /opt/foxforge-container/source checkout --detach "$APPROVED_SHA"
 test "$(sudo git -C /opt/foxforge-container/source rev-parse HEAD)" = "$APPROVED_SHA"
 test -z "$(sudo git -C /opt/foxforge-container/source status --porcelain)"
 cd /opt/foxforge-container/source
-sudo docker build -t foxforge:0.3.1 .
-sudo docker image inspect foxforge:0.3.1 --format '{{.Id}}'
+sudo docker build -t foxforge:0.4.0 .
+sudo docker image inspect foxforge:0.4.0 --format '{{.Id}}'
 ```
 
 The Python base and gateway image are pinned by digest. Runtime Python dependencies
@@ -272,6 +277,35 @@ Compose checkout from the application UID. No timer invokes inference.
 
 ## Upgrades, backups and rollback
 
+### Upgrading an existing 0.3.1 container deployment to 0.4.0
+
+This is an operator-run checklist, not an automatic migration, and it was not
+exercised against any live deployment by the release process.
+
+1. Stop every writer (discovery timer, service and manual planning commands), then
+   take a new backup with `storage backup --writers-stopped` and confirm it with
+   `storage verify --directory`. Restore into a new directory to check task history.
+2. Keep the 0.3.1 image (by digest or saved archive) and the verified backup.
+3. Build `foxforge:0.4.0`, review `docker compose --profile cli config --quiet`,
+   then run `storage verify`, `projects list` and a known `tasks show` against a
+   copy before switching `compose.yaml` to the new image.
+4. Compatibility: the control plane remains planning-only and schema version 1.
+   Existing task histories, authorizations and artifacts are not rewritten. The
+   0.4.0 worker tables (`workers_v1`, `worker_attempts_v1`, `worker_events_v1`) are
+   additive and appear only if a worker controller is used against that database;
+   the production Compose stack runs no worker and mounts no Docker socket.
+5. Worker receipts and committed worker artifacts are included in backup
+   verification; staged-only or mismatched worker artifacts fail verification.
+6. Rollback: stop writers, archive and verify the current state **with 0.4.0**
+   (older readers ignore worker tables but cannot validate worker histories or
+   artifacts), then restart the retained 0.3.1 image against a verified copy. Tasks
+   created after the upgrade stay in the archive and are not silently merged.
+7. The experimental synthetic worker runs only on a separate disposable host; see
+   [WORKER_FOUNDATION.md](WORKER_FOUNDATION.md). Do not move it onto this VM.
+
+New plans also write an optional `plan.html`; see [DENKIT.md](DENKIT.md) for its
+limitations.
+
 Before an upgrade, stop both generations of writers and archive each control
 plane separately with `storage backup --writers-stopped`. Stop the gateway before
 backing up `/var/lib/freellmapi` plus its protected encryption-key configuration;
@@ -294,7 +328,7 @@ container backup, not silently merged into the old database. Rehearse read-only
 
 The image's entrypoint refuses legacy `issue`, `watch`, shell and publishing
 commands. Existing venv execution workflows remain legacy opt-in paths. This
-release adds no coding workers, deployment tools, infrastructure credentials,
+control-plane deployment adds no execution workers, deployment tools, infrastructure credentials,
 Docker socket mounts, public dashboard, or production automation.
 
 `FOXFORGE_CONTROL_PLANE_ONLY=1` is baked into the image. Leave it set: legacy
