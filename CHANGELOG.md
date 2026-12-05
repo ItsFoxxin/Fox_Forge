@@ -1,5 +1,54 @@
 # Changelog
 
+## Unreleased
+
+## 0.4.0
+
+- Add a bounded, versioned Ed25519-signed JSON worker protocol with exact
+  assignment/action/revision/path/budget scope, replay protection and cancellation.
+- Reuse control-plane SQLite for worker identities, leases, execution attempts,
+  ordered events and audit; preserve issue/planning authorization separation.
+- Add a separate optional disposable Linux sandbox with mock inference, fixed
+  fixture tools/tests, network denial, non-root/read-only execution, resource/output
+  bounds, cancellation, expired-container cleanup and durable worker replay inbox.
+- Add separate centrally versioned Qwen profiles, explicit approved model export
+  and configuration-integrity checks; preserve all six legacy templates/settings.
+- Add worker protocol/security/profile tests, real-container CI probes and a
+  documented threat model, developer guide and staged legacy consolidation plan.
+- Include worker tables/artifacts in existing backup verification. No core task
+  records, legacy histories or production installations are rewritten.
+- Add a self-contained Fox Den Midnight (`DenKit v0.1`) HTML view for validated
+  implementation plans while preserving the existing Markdown and JSON artifacts.
+  The view shows every subtask field, preserves multiline prose, and wraps long
+  content; `plan.html` is optional, written atomically, and a failure to produce it
+  is reported as a warning without blocking planning.
+- Centralize the ten semantic theme tokens and document their accessible,
+  dependency-free use for future FoxForge surfaces.
+- Security corrections: verify Docker container removal (or independently proven
+  absence) and report unresolved cleanup as an uncertain `interrupted` attempt with
+  the container identity preserved; stage artifacts per attempt, promote them only
+  after the SQLite commit, and add repeatable artifact reconciliation. Backup
+  verification now requires committed worker artifacts to match their results.
+
+Deployment impact: worker execution is synthetic-only and optional. No worker is
+added to production Compose. Deploy no prototype on the existing control-plane VM;
+use a separate disposable Docker host/CI runner. See docs/WORKER_FOUNDATION.md.
+Real Qwen/inference, live issues, publishing, remote worker transport, autonomous
+coding, deployment and infrastructure operations remain deferred to later
+numbered releases such as 0.4.1.
+
+Upgrade from 0.3.1: the planning control plane and legacy assets are compatible and
+need no migration; schema version 1 is retained and worker tables are additive,
+created only if a worker controller is run against a database. Verify a backup with
+`storage backup`/`storage verify` first, and keep the 0.3.1 image and a verified
+backup for rollback. Older readers ignore worker tables but cannot validate worker
+histories, so archive and verify with 0.4.0 before any rollback. See
+docs/CONTAINER_DEPLOYMENT.md and docs/WORKER_FOUNDATION.md.
+
+Limitation: `plan.html` is optional and not authoritative. A failed replacement may
+leave an older `plan.html`, and its warning is not a durable retry record; use
+`plan.json` and `plan.md` and verify HTML freshness. See docs/DENKIT.md.
+
 ## 0.3.1
 
 - Add a digest-pinned Python 3.13/Debian container with a restricted one-shot CLI,
