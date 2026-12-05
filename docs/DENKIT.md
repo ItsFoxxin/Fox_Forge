@@ -49,6 +49,12 @@ JSON output; the field is absent on success. Warnings contain fixed codes only,
 never exception text. The warning is not stored in the database (no migration)
 and there is no automatic retry; the duplicate-task path does not regenerate it.
 
+**Limitations.** `plan.html` is never authoritative: `plan.json` and `plan.md` are.
+A failed replacement of an existing file leaves the older `plan.html` in place, so
+the HTML can be stale. Operators must act on the immediate warning and verify that
+`plan.html` is current (for example against `plan.json`) before relying on it. The
+warning is not a durable retry record and is not stored; nothing re-runs generation.
+
 ## Scope
 
 DenKit v0.1 applies to the static plan review surface only. A future dashboard
